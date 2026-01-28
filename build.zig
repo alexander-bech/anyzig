@@ -80,13 +80,7 @@ pub fn build(b: *std.Build) !void {
         });
         setBuildOptions(b, exe, .zls);
         const install = b.addInstallArtifact(exe, .{});
-
-        const run = b.addRunArtifact(exe);
-        run.step.dependOn(&install.step);
-        if (b.args) |args| {
-            run.addArgs(args);
-        }
-        b.step("zls", "").dependOn(&run.step);
+        b.step("zls", "").dependOn(&install.step);
     }
 
     const test_step = b.step("test", "");

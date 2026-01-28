@@ -436,6 +436,9 @@ pub fn main() !void {
 
         const url = try getVersionUrl(arena, app_data_path, semantic_version);
         defer url.deinit(arena);
+
+        std.debug.print("url official {s}, fetch {s}\n", .{ url.official, url.fetch });
+
         const hash = hashAndPath(try cmdFetch(
             gpa,
             arena,
@@ -873,22 +876,132 @@ fn makeOfficialUrl(arena: Allocator, semantic_version: SemanticVersion) Download
     };
 }
 
+pub const BuildEntry = struct {
+    tarball: []const u8,
+    shasum: []const u8,
+    size: []const u8, // or u64 if you want to parse it to number
+};
+
+pub const Downloads = struct {
+    version: []const u8,
+    date: []const u8,
+
+    // Individual targets – all optional
+    @"aarch64-linux": ?BuildEntry = null,
+    @"aarch64-macos": ?BuildEntry = null,
+    @"aarch64-windows": ?BuildEntry = null,
+    @"arm-linux": ?BuildEntry = null,
+    @"loongarch64-linux": ?BuildEntry = null,
+    @"riscv64-linux": ?BuildEntry = null,
+    @"x86-linux": ?BuildEntry = null,
+    @"x86-windows": ?BuildEntry = null,
+    @"x86_64-linux": ?BuildEntry = null,
+    @"x86_64-macos": ?BuildEntry = null,
+    @"x86_64-windows": ?BuildEntry = null,
+    @"wasm32-wasi": ?BuildEntry = null,
+
+    // Optional: helper to get entry by target name (string key)
+    pub fn get(self: Downloads, target: []const u8) ?BuildEntry {
+        if (std.mem.eql(u8, target, "aarch64-linux")) return self.@"aarch64-linux";
+        if (std.mem.eql(u8, target, "aarch64-macos")) return self.@"aarch64-macos";
+        if (std.mem.eql(u8, target, "aarch64-windows")) return self.@"aarch64-windows";
+        if (std.mem.eql(u8, target, "arm-linux")) return self.@"arm-linux";
+        if (std.mem.eql(u8, target, "loongarch64-linux")) return self.@"loongarch64-linux";
+        if (std.mem.eql(u8, target, "riscv64-linux")) return self.@"riscv64-linux";
+        if (std.mem.eql(u8, target, "x86-linux")) return self.@"x86-linux";
+        if (std.mem.eql(u8, target, "x86-windows")) return self.@"x86-windows";
+        if (std.mem.eql(u8, target, "x86_64-linux")) return self.@"x86_64-linux";
+        if (std.mem.eql(u8, target, "x86_64-macos")) return self.@"x86_64-macos";
+        if (std.mem.eql(u8, target, "x86_64-windows")) return self.@"x86_64-windows";
+        if (std.mem.eql(u8, target, "wasm32-wasi")) return self.@"wasm32-wasi";
+        return null;
+    }
+};
+
+fn encode(in: []const u8, out: []u8) []const u8 {
+    var fa = std.heap.FixedBufferAllocator.init(out);
+    const gpa = fa.allocator();
+
+    var array = std.ArrayList(u8).init(gpa);
+    defer array.deinit();
+
+    var easybuf: [10]u8 = undefined;
+
+    for (in) |char| {
+        if (char == '+') {
+            const tmp = std.fmt.bufPrint(&easybuf, "%{X:0>2}", .{char}) catch unreachable;
+            array.appendSlice(tmp) catch unreachable;
+        } else {
+            array.append(char) catch unreachable;
+        }
+    }
+
+    return array.toOwnedSlice() catch unreachable;
+}
+
 fn getVersionUrl(
     arena: Allocator,
     app_data_path: []const u8,
     semantic_version: SemanticVersion,
 ) !DownloadUrl {
-    if (build_options.exe == .zls) return DownloadUrl.initOfficial(std.fmt.allocPrint(
-        arena,
-        "https://builds.zigtools.org/zls-{s}-{}.{s}",
-        .{ switch (determineVersionKind(semantic_version)) {
-            .dev => arch_os,
-            .release => |release| switch (release.order(arch_os_swap_release)) {
-                .lt => os_arch,
-                .gt, .eq => arch_os,
-            },
-        }, semantic_version, archive_ext },
-    ) catch |e| oom(e));
+    if (build_options.exe == .zls) {
+        //https://releases.zigtools.org/v1/zls/select-version?zig_version=0.16.0-dev.2261%2Bd6b3dd25a&compatibility=full
+
+        // ask for zls builds from zigtools.org
+
+        var http_client: std.http.Client = .{ .allocator = arena };
+        defer http_client.deinit();
+        try http_client.initDefaultProxies(arena);
+
+        var body = std.ArrayList(u8).init(arena);
+        defer body.deinit();
+
+        const location = std.fmt.allocPrint(
+            arena,
+            "https://releases.zigtools.org/v1/zls/select-version?zig_version={any}&compatibility=full",
+            .{semantic_version},
+        ) catch |e| oom(e);
+
+        var buf: [1024]u8 = undefined;
+        const location_decoded = encode(location, &buf);
+
+        std.debug.print("fetching zls version from: {s}\n", .{location_decoded});
+
+        const resp = http_client.fetch(.{
+            .response_storage = .{ .dynamic = &body },
+            .method = .GET,
+            .location = .{ .url = location_decoded },
+        }) catch |e| errExit(
+            "failed to fetch zls version for zig version '{any}': {s}",
+            .{ semantic_version, @errorName(e) },
+        );
+
+        if (resp.status != .ok) errExit(
+            "failed to fetch zls version for zig version '{any}': server returned status code {s}",
+            .{ semantic_version, resp.status.phrase() orelse "bad" },
+        );
+
+        const parsed = std.json.parseFromSlice(Downloads, arena, body.items, .{
+            .allocate = .alloc_if_needed,
+            .ignore_unknown_fields = true, // ← very useful if format ever gains new targets
+        }) catch |e| errExit(
+            "failed to parse zls download index for zig version '{any}': {s}",
+            .{ semantic_version, @errorName(e) },
+        );
+        defer parsed.deinit();
+
+        const downloads: Downloads = parsed.value;
+
+        const entry = downloads.get(arch_os) orelse errExit(
+            "no zls build found for zig version '{any}' and target '{s}'",
+            .{ semantic_version, arch_os },
+        );
+
+        std.debug.print("found zls download url: {s}\n", .{entry.tarball});
+
+        const duped = arena.dupe(u8, entry.tarball) catch |e| oom(e);
+        return DownloadUrl.initOfficial(duped);
+    }
 
     if (!isMachVersion(semantic_version)) return makeOfficialUrl(arena, semantic_version);
 
